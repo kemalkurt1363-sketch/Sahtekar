@@ -306,7 +306,7 @@ async function start(){
     players.forEach(p=>b.set(R().collection("cards").doc(p.id),{g,t:p.id===imp?"imp":"word",w:p.id===imp?"":word}));
     b.set(R().collection("secret").doc("word"),{g,w:word,alt:entry,imp});
     await b.commit();
-    await R().update({phase:"clue",g,cat,order,turn:0,lim:order.length*2,vr:0,ct:Number(ui.ct),vt:Number(ui.vt),result:null,guess:null,word:null,imp:null,cats:ui.cats.slice(),note:pk.note||""});
+    await R().update({phase:"clue",g,cat,order,turn:0,lim:order.length*2,vr:0,rs:0,cand:null,ct:Number(ui.ct),vt:Number(ui.vt),result:null,guess:null,word:null,imp:null,cats:ui.cats.slice(),note:pk.note||""});
     logEv("game",{n:players.length,cat});
   }catch(e){err="Başlatılamadı: "+(e.message||e.code);render()}
 }
@@ -315,7 +315,7 @@ async function advanceClue(turn,text){
   await db.runTransaction(async t=>{
     const sn=await t.get(ref),d=sn.data();
     if(!d||d.phase!=="clue"||d.turn!==turn)return;
-    const uid=d.order[turn%d.order.length];
+    const uid=d.order[(turn-(d.rs||0))%d.order.length];
     t.set(ref.collection("clues").doc(d.g+"_"+turn),{g:d.g,turn,uid,text});
     const next=turn+1;
     t.update(ref,next>=(d.lim||d.order.length*2)?{phase:"vote",turn:next}:{turn:next});
@@ -323,7 +323,7 @@ async function advanceClue(turn,text){
 }
 async function sendClue(){
   const t=(ui.clue||"").trim();
-  if(!t||room.phase!=="clue"||room.order[room.turn%room.order.length]!==me.id)return;
+  if(!t||room.phase!=="clue"||room.order[(room.turn-(room.rs||0))%room.order.length]!==me.id)return;
   const turn=room.turn;ui.clue="";
   try{await advanceClue(turn,t)}catch(e){err="Gönderilemedi: "+(e.message||e.code);render()}
 }
@@ -343,11 +343,15 @@ async function checkVotes(force){
   const v=votes.filter(x=>x.g===room.g&&(x.vr||0)===vr);
   if((!force&&v.length<players.length)||players.length<1||finG===key)return;
   finG=key;
-  const tally={};v.forEach(x=>tally[x.target]=(tally[x.target]||0)+1);
+  const cand=room.cand,vv=cand?v.filter(x=>cand.includes(x.target)):v;
+  const tally={};vv.forEach(x=>tally[x.target]=(tally[x.target]||0)+1);
   const top=Object.keys(tally).sort((a,b)=>tally[b]-tally[a]);
   const tie=top.length>1&&tally[top[0]]===tally[top[1]];
   try{
-    if(tie&&vr<2){await R().update({phase:"clue",lim:(room.lim||room.order.length*2)+room.order.length,vr:vr+1});return}
+    if(tie&&vr<2){
+      const tied=top.filter(id=>tally[id]===tally[top[0]]),ord=room.order.filter(id=>tied.includes(id)),order=ord.length?ord:tied;
+      await R().update({phase:"clue",order,cand:order,rs:room.turn,lim:room.turn+order.length,vr:vr+1});return
+    }
     const accused=tie?null:top[0],hs=await hostSecret();
     if(accused&&accused===hs.imp)await R().update({phase:"guess",result:{tally,accused}});
     else await finish({tally,accused},false,"");
@@ -608,15 +612,15 @@ function render(){
       const cl=clues.filter(c=>c.g===g).sort((a,b)=>a.turn-b.turn);
       const clueRows=cl.map(c=>`<div class="pl"><span>${pn(c.uid)}</span><b>${esc(c.text)}</b></div>`).join("");
       if(room.phase==="clue"){
-        const cur=room.order[room.turn%room.order.length],mine=cur===me.id;
-        h+=`<div class="card"><h2>${Math.floor(room.turn/room.order.length)+1}. tur<span id="cd" style="float:right;font-size:18px"></span></h2>${room.vr>0?'<p class="me">Oylar eşit çıktı! Bir tur daha ipucu, sonra yeni oylama.</p>':""}${clueRows}`+
+        const cur=room.order[(room.turn-(room.rs||0))%room.order.length],mine=cur===me.id;
+        h+=`<div class="card"><h2>${room.vr>0?"Eşitlik turu":(Math.floor(room.turn/room.order.length)+1)+". tur"}<span id="cd" style="float:right;font-size:18px"></span></h2>${room.vr>0?`<p class="me">Oylar eşit çıktı! Sadece eşit oy alanlar ipucu veriyor: ${room.order.map(id=>esc(nameOf(id))).join(", ")}.</p>`:""}${clueRows}`+
         `<p class="${mine?"me":"mu"}">${mine?"Sıra sende! Tek kelime ipucu yaz:":pn(cur,20)+" yazıyor…"}</p>`+
         (mine?`<input id="ci" data-m="clue" placeholder="İpucu" maxlength="20" value="${esc(ui.clue||"")}"><button data-on="sendClue">Gönder</button>`:"")+`</div>`;
       }else{
         h+=`<div class="card"><h2>İpuçları</h2>${clueRows}</div>`;
         if(room.phase==="vote"){
           const vr=room.vr||0,my=votes.find(v=>v.g===g&&(v.vr||0)===vr&&v.uid===me.id);
-          h+=`<div class="card"><h2>Sahtekâr kim?<span id="cd" style="float:right;font-size:18px"></span></h2>`+players.filter(p=>p.id!==me.id).map(p=>`<button class="vote ${my&&my.target===p.id?"on":""}" data-on="castVote" data-a="${esc(p.id)}"><span style="display:inline-flex;align-items:center;gap:8px">${avHtml(p.av,28)} ${esc(p.name)}</span></button>`).join("")+`<div class="mu">${votes.filter(v=>v.g===g&&(v.vr||0)===vr).length}/${players.length} oy verdi</div></div>`;
+          h+=`<div class="card"><h2>Sahtekâr kim?<span id="cd" style="float:right;font-size:18px"></span></h2>${room.cand?'<p class="mu">Sadece eşit oy alanlara oy verilir.</p>':""}`+players.filter(p=>p.id!==me.id&&(!room.cand||room.cand.includes(p.id))).map(p=>`<button class="vote ${my&&my.target===p.id?"on":""}" data-on="castVote" data-a="${esc(p.id)}"><span style="display:inline-flex;align-items:center;gap:8px">${avHtml(p.av,28)} ${esc(p.name)}</span></button>`).join("")+`<div class="mu">${votes.filter(v=>v.g===g&&(v.vr||0)===vr).length}/${players.length} oy verdi</div></div>`;
         }else if(room.phase==="guess"){
           const imps=myCard&&myCard.g===g&&myCard.t==="imp",acc=(room.result||{}).accused;
           h+=`<div class="card"><h2>Sahtekâr yakalandı! 🕵️</h2>`+(imps?`<p class="me">Yakalandın, ama kelimeyi doğru bilirsen 1 puan kazanırsın. Kelime ne?</p><input id="gi" data-m="guess" placeholder="Tahminin" maxlength="30" value="${esc(ui.guess||"")}"><button data-on="sendGuess">Tahmin et</button>`:`<p class="mu">${pn(acc,20)} sahtekâr çıktı. Şimdi kelimeyi tahmin etmeye çalışıyor…</p>`)+`</div>`;
